@@ -5,7 +5,12 @@ const recoveryForm = byId('recovery-form');
 const requestList = byId('requests-list');
 const documentList = byId('documents-list');
 const imageForm = byId('image-upload');
+const catalogSlot = byId('catalog-slot');
+const catalogForm = byId('catalog-form');
+const catalogFields = byId('catalog-fields');
+const catalogStatus = byId('catalog-status');
 const documentForm = byId('document-upload');
+const publicDocumentForm = byId('public-document-upload');
 const statusLabels = { new: 'Mới', working: 'Đang xử lý', done: 'Đã xử lý' };
 const imageTypes = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const documentTypes = {
@@ -52,7 +57,11 @@ function showLogin() {
   byId('requests-more').hidden = true;
   byId('documents-more').hidden = true;
   imageForm.reset();
+  catalogForm.reset();
+  catalogFields.disabled = true;
   documentForm.reset();
+  publicDocumentForm.reset();
+  byId('public-document-status').textContent = '';
   recoveryForm.reset();
 }
 
@@ -107,14 +116,41 @@ function refreshImage() {
   preview.hidden = true;
   preview.onload = () => { preview.hidden = false; };
   preview.onerror = () => { preview.hidden = true; };
-  preview.src = imageUrl(imageForm.elements.product.value);
+  preview.src = imageUrl(catalogSlot.value);
 }
 
-function documentName(key) {
-  const match = /^[a-f0-9-]+--([a-f0-9]+)\.[a-z]+$/.exec(key);
-  if (!match || match[1].length % 2 !== 0) return key;
-  const bytes = Uint8Array.from(match[1].match(/../g), chunk => parseInt(chunk, 16));
-  return new TextDecoder().decode(bytes);
+let catalogLoad = 0;
+async function loadCatalogSlot() {
+  const load = ++catalogLoad;
+  const id = catalogSlot.value;
+  const extra = id.startsWith('slot-');
+  catalogFields.disabled = true;
+  catalogForm.reset();
+  catalogStatus.hidden = true;
+  byId('catalog-details').hidden = !extra;
+  const { data, error } = await client.from('td_product_catalog')
+    .select('name,category,description,price_vnd').eq('id', id).maybeSingle();
+  if (load !== catalogLoad || byId('admin-panel').hidden) return;
+  if (error) {
+    catalogStatus.textContent = 'Chưa tải được danh mục. Kiểm tra migration danh mục sản phẩm trong Supabase hoặc tải lại trang.';
+    catalogStatus.hidden = false;
+    throw error;
+  }
+  for (const field of ['name', 'category', 'description']) {
+    catalogForm.elements[field].value = data?.[field] ?? '';
+  }
+  catalogForm.elements.price.value = data?.price_vnd ?? '';
+  catalogFields.disabled = false;
+}
+
+async function uploadDocument(bucket, folder, file, extension) {
+  const name = Array.from(new TextEncoder().encode(file.name), byte => byte.toString(16).padStart(2, '0')).join('');
+  const key = crypto.randomUUID() + '--' + name + '.' + extension;
+  const path = folder ? folder + '/' + key : key;
+  const { error } = await client.storage.from(bucket).upload(path, file, {
+    contentType: documentTypes[extension]
+  });
+  if (error) throw error;
 }
 
 function renderDocument(file) {
@@ -170,10 +206,11 @@ async function showAdmin(session) {
   byId('admin-panel').hidden = false;
   setNotice('');
   refreshImage();
-  const [requests, documents] = await Promise.allSettled([loadRequests(), loadDocuments(true)]);
+  const [requests, documents, catalog] = await Promise.allSettled([loadRequests(), loadDocuments(true), loadCatalogSlot()]);
   const unavailable = [];
   if (requests.status === 'rejected') unavailable.push('yêu cầu hỗ trợ và báo giá');
   if (documents.status === 'rejected') unavailable.push('tài liệu nội bộ');
+  if (catalog.status === 'rejected') unavailable.push('danh mục sản phẩm');
   if (unavailable.length) {
     setNotice('Chưa tải được ' + unavailable.join(', ') + ' từ Supabase. Vui lòng tải lại trang.', true);
   }
@@ -270,12 +307,42 @@ async function startAdmin() {
     withButton(event.currentTarget, loadRequests, 'Chưa tải được yêu cầu.'));
   byId('documents-more').addEventListener('click', event =>
     withButton(event.currentTarget, () => loadDocuments(), 'Chưa tải được danh sách tài liệu.'));
-  imageForm.elements.product.addEventListener('change', refreshImage);
+  catalogSlot.addEventListener('change', () => {
+    imageForm.reset();
+    refreshImage();
+    loadCatalogSlot().catch(() => setNotice('Chưa tải được thông tin sản phẩm.', true));
+  });
+
+  catalogForm.addEventListener('submit', event => {
+    event.preventDefault();
+    const id = catalogSlot.value;
+    const fields = catalogForm.elements;
+    const price = fields.price.value;
+    const record = { id, price_vnd: price === '' ? null : fields.price.valueAsNumber };
+    if (id.startsWith('slot-')) {
+      record.name = fields.name.value.trim();
+      if (!record.name) {
+        setNotice('Nhập tên sản phẩm để hiển thị ô này.', true);
+        fields.name.focus();
+        return;
+      }
+      record.category = fields.category.value.trim();
+      record.description = fields.description.value.trim();
+    }
+    catalogSlot.disabled = true;
+    withButton(event.submitter, async () => {
+      const { error } = await client.from('td_product_catalog').upsert(record);
+      if (error) throw error;
+      setNotice('Đã lưu thông tin sản phẩm.');
+    }, 'Chưa lưu được thông tin sản phẩm. Vui lòng thử lại.').finally(() => {
+      catalogSlot.disabled = false;
+    });
+  });
 
   imageForm.addEventListener('submit', event => {
     event.preventDefault();
     const file = imageForm.elements.file.files[0];
-    const product = imageForm.elements.product.value;
+    const product = catalogSlot.value;
     if (!file || !imageTypes.has(file.type) || file.size > 5 * 1024 * 1024) {
       setNotice('Chọn ảnh JPG, PNG hoặc WebP tối đa 5 MB.', true);
       return;
@@ -285,29 +352,44 @@ async function startAdmin() {
         upsert: true, contentType: file.type, cacheControl: '60'
       });
       if (error) throw error;
-      imageForm.elements.file.value = '';
-      refreshImage();
+      if (catalogSlot.value === product) {
+        imageForm.elements.file.value = '';
+        refreshImage();
+      }
       setNotice('Đã lưu ảnh sản phẩm.');
     }, 'Chưa lưu được ảnh. Vui lòng thử lại.');
   });
 
-  documentForm.addEventListener('submit', event => {
+  for (const form of [documentForm, publicDocumentForm]) form.addEventListener('submit', event => {
     event.preventDefault();
-    const file = documentForm.elements.file.files[0];
+    const isPublic = form === publicDocumentForm;
+    const status = isPublic ? byId('public-document-status') : notice;
+    const category = isPublic ? form.elements.category.value : '';
+    const file = form.elements.file.files[0];
     const extension = file?.name.split('.').at(-1).toLowerCase();
-    if (!file || !Object.hasOwn(documentTypes, extension) ||
-        file.name.length > 180 || file.size > 20 * 1024 * 1024) {
-      setNotice('Chọn tệp PDF, DOCX, XLSX hoặc PPTX tối đa 20 MB và có tên tối đa 180 ký tự.', true);
+    if (isPublic && !Object.hasOwn(documentGroups, category)) {
+      status.textContent = 'Chọn nhóm tài liệu trước khi đăng.';
       return;
     }
-    const name = Array.from(new TextEncoder().encode(file.name), byte => byte.toString(16).padStart(2, '0')).join('');
-    const key = crypto.randomUUID() + '--' + name + '.' + extension;
+    if (!file || !Object.hasOwn(documentTypes, extension) ||
+        file.name.length > 180 || new TextEncoder().encode(file.name).length > 450 ||
+        file.size > 20 * 1024 * 1024) {
+      status.textContent = 'Chọn tệp PDF, DOCX, XLSX hoặc PPTX tối đa 20 MB và rút gọn tên tệp nếu quá dài.';
+      return;
+    }
+    status.textContent = 'Đang tải tài liệu lên…';
     withButton(event.submitter, async () => {
-      const { error } = await client.storage.from('td-documents').upload(key, file, {
-        contentType: documentTypes[extension]
-      });
-      if (error) throw error;
-      documentForm.reset();
+      try {
+        await uploadDocument(isPublic ? publicDocumentBucket : 'td-documents', category, file, extension);
+      } catch {
+        status.textContent = 'Chưa tải được tài liệu. Kiểm tra thiết lập Supabase rồi thử lại.';
+        return;
+      }
+      form.reset();
+      if (isPublic) {
+        status.textContent = 'Đã đăng vào nhóm ' + documentGroups[category] + '.';
+        return;
+      }
       setNotice('Đã thêm tài liệu.');
       try {
         await loadDocuments(true);
