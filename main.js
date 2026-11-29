@@ -93,6 +93,26 @@ docFilters.forEach(filter => {
 const supportForm = document.getElementById('support-form');
 const supportFormNote = document.getElementById('support-form-note');
 const supportSubmit = supportForm.querySelector('button[type="submit"]');
+const captchaContainer = document.getElementById('support-captcha');
+let captchaWidget;
+let pendingSubmission;
+if (turnstileSiteKey) {
+  captchaContainer.hidden = false;
+  const script = document.createElement('script');
+  window.tdSupportCaptchaReady = () => {
+    captchaWidget = window.turnstile.render(captchaContainer, {
+      sitekey: turnstileSiteKey,
+      action: 'support_request',
+      size: 'flexible'
+    });
+  };
+  script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit&onload=tdSupportCaptchaReady';
+  script.async = true;
+  script.addEventListener('error', () => {
+    supportFormNote.textContent = 'Chưa tải được xác minh. Hãy tải lại trang hoặc liên hệ qua Zalo.';
+  });
+  document.head.append(script);
+}
 if (useSupabase) {
   document.querySelectorAll('[data-product-image]').forEach(image => {
     const uploaded = new Image();
@@ -255,6 +275,11 @@ supportForm.addEventListener('submit', async event => {
     supportDescription.focus();
     return;
   }
+  const token = captchaWidget === undefined ? '' : window.turnstile.getResponse(captchaWidget);
+  if (turnstileSiteKey && !token) {
+    supportFormNote.textContent = 'Vui lòng hoàn thành xác minh chống spam rồi gửi lại.';
+    return;
+  }
 
   supportSubmit.disabled = true;
   quoteContinue.disabled = true;
@@ -262,22 +287,36 @@ supportForm.addEventListener('submit', async event => {
   supportFormNote.textContent = 'Đang gửi yêu cầu…';
   try {
     if (!useSupabase) throw new Error('Supabase chưa được cấu hình');
-    const response = await fetch(supabaseUrl + '/rest/v1/rpc/td_submit_support', {
+    const payload = { customer, phone: displayPhone(callback), equipment: fields.get('equipment'), description };
+    const fingerprint = JSON.stringify(payload);
+    if (turnstileSiteKey && pendingSubmission?.fingerprint !== fingerprint) {
+      pendingSubmission = { fingerprint, key: crypto.randomUUID() };
+    }
+    const endpoint = turnstileSiteKey ? '/functions/v1/submit-support' : '/rest/v1/rpc/td_submit_support';
+    const body = turnstileSiteKey ? { ...payload, token, key: pendingSubmission.key } : {
+      p_customer: payload.customer, p_phone: payload.phone,
+      p_equipment: payload.equipment, p_description: payload.description
+    };
+    const response = await fetch(supabaseUrl + endpoint, {
       method: 'POST',
       headers: { apikey: supabaseConfig.publishableKey, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        p_customer: customer,
-        p_phone: displayPhone(callback),
-        p_equipment: fields.get('equipment'),
-        p_description: description
-      }),
+      body: JSON.stringify(body),
       signal: AbortSignal.timeout(20000)
     });
     const result = response.ok ? await response.json() : null;
-    if (result !== true) {
+    if (response.status === 429) {
+      supportFormNote.textContent = 'Đã có nhiều yêu cầu trong thời gian ngắn. Vui lòng thử lại sau vài phút hoặc gọi hotline.';
+      return;
+    }
+    if (response.status === 422 && turnstileSiteKey) {
+      supportFormNote.textContent = 'Xác minh đã hết hạn hoặc chưa hợp lệ. Vui lòng xác minh lại.';
+      return;
+    }
+    if (turnstileSiteKey ? result?.code !== 'accepted' : result !== true) {
       throw new Error('Yêu cầu chưa được xác nhận');
     }
     supportForm.reset();
+    pendingSubmission = undefined;
     if (submittedQuote && submittedQuote === quoteText()) cart = {};
     setQuoteDraft('');
     supportFormNote.textContent = submittedQuote
@@ -286,6 +325,7 @@ supportForm.addEventListener('submit', async event => {
   } catch {
     supportFormNote.textContent = 'Chưa xác nhận được yêu cầu. Bạn có thể liên hệ qua Zalo hoặc gọi hotline.';
   } finally {
+    if (captchaWidget !== undefined) window.turnstile.reset(captchaWidget);
     supportSubmit.disabled = false;
     quoteCancel.disabled = false;
     updateCart();

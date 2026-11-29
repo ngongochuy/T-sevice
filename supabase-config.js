@@ -7,3 +7,6 @@ const supabaseConfig = Object.freeze({
 const supabaseUrl = supabaseConfig.url.replace(/\/+$/, '');
 const useSupabase = /^https:\/\/[a-z0-9-]+\.supabase\.co$/i.test(supabaseUrl)
   && supabaseConfig.publishableKey.startsWith('sb_publishable_');
+
+const enableProtectedSupport = true;
+const turnstileSiteKey = enableProtectedSupport ? '0x4AAAAAAGYOaWtyUevyo39i' : '';
